@@ -75,6 +75,15 @@
   .status.success { color: #2a7a2a; }
   .status.error { color: #c44; }
 
+  /* 処理中の進捗表示（送付先付番） */
+  .progress-wrap { max-width: 520px; margin: 0 auto 12px; }
+  .progress-track { height: 10px; background: #e3e8f0; border-radius: 5px; overflow: hidden; }
+  .progress-bar { height: 100%; width: 0; background: #4a90d9; transition: width 0.2s; }
+  .progress-bar.success { background: #2a7a2a; }
+  .progress-bar.error { background: #c44; }
+  .progress-text { font-size: 13px; color: #555; text-align: center; margin-top: 6px; }
+  .progress-note { font-size: 12px; color: #888; text-align: center; margin-top: 2px; }
+
   /* 変換オプション */
   .convert-options {
     background: #fff; border: 1px solid #ddd; border-radius: 8px;
@@ -350,6 +359,11 @@
       <b>ZIPで出力</b>：全ファイルをまとめてZIPダウンロード。数十件まで向け。<br>
       <b>フォルダへ直接出力</b>：1件ずつ直接書き出すため大量件数でもメモリ不足になりません。初回に「フォルダへのアクセスを許可しますか？」と表示されたら「許可」を押し、出力先フォルダを選んでください。Chrome・Edge のみ対応。
     </p>
+    <div id="renameProgress" class="progress-wrap" style="display:none;">
+      <div class="progress-track"><div id="renameProgressBar" class="progress-bar"></div></div>
+      <div id="renameProgressText" class="progress-text"></div>
+      <div id="renameProgressNote" class="progress-note">処理中はこのタブを閉じないでください（閉じると処理が中断されます）</div>
+    </div>
     <div class="status" id="renameStatus"></div>
     <div id="renameOutput" style="margin-top:12px;"></div>
   </div>
@@ -528,7 +542,8 @@ async function loadOfficePreview(file) {
       if (!window.mammoth) await loadScript('https://unpkg.com/mammoth@1.8.0/mammoth.browser.min.js');
       const buf = await file.arrayBuffer();
       const result = await mammoth.convertToHtml({ arrayBuffer: buf });
-      officePreview.innerHTML = result.value;
+      const DP = await ensureDOMPurify();
+      officePreview.innerHTML = DP.sanitize(result.value);
       officePreview.style.display = 'block';
       setStatus('プレビューを表示しています。内容を確認して「印刷 / PDF保存」を押してください。');
     } else if (ext.endsWith('.xlsx') || ext.endsWith('.xls')) {
@@ -538,10 +553,11 @@ async function loadOfficePreview(file) {
       let html = '';
       for (const name of wb.SheetNames) {
         const ws = wb.Sheets[name];
-        html += `<h3 style="margin:16px 0 8px;font-size:15px;">シート: ${name}</h3>`;
+        html += `<h3 style="margin:16px 0 8px;font-size:15px;">シート: ${escHtml(name)}</h3>`;
         html += XLSX.utils.sheet_to_html(ws, { editable: false });
       }
-      officePreview.innerHTML = html;
+      const DP = await ensureDOMPurify();
+      officePreview.innerHTML = DP.sanitize(html);
       officePreview.style.display = 'block';
       setStatus('プレビューを表示しています。内容を確認して「印刷 / PDF保存」を押してください。');
     }
@@ -557,13 +573,25 @@ function renderList() {
     const li = document.createElement('li');
     li.draggable = true;
     li.dataset.index = i;
-    const pageInfo = item.pageCount != null ? `<span class="pages">${item.pageCount}ページ</span>` : '';
-    li.innerHTML = `
-      <span class="num">${i + 1}</span>
-      <span class="name" title="${item.file.name}">${item.file.name}</span>
-      ${pageInfo}
-      <button class="remove" title="削除">&times;</button>
-    `;
+    const numEl = document.createElement('span');
+    numEl.className = 'num';
+    numEl.textContent = String(i + 1);
+    const nameEl = document.createElement('span');
+    nameEl.className = 'name';
+    nameEl.textContent = item.file.name;
+    nameEl.title = item.file.name;
+    li.append(numEl, nameEl);
+    if (item.pageCount != null) {
+      const pagesEl = document.createElement('span');
+      pagesEl.className = 'pages';
+      pagesEl.textContent = item.pageCount + 'ページ';
+      li.append(pagesEl);
+    }
+    const removeBtn = document.createElement('button');
+    removeBtn.className = 'remove';
+    removeBtn.title = '削除';
+    removeBtn.textContent = '×';
+    li.append(removeBtn);
     li.querySelector('.remove').addEventListener('click', () => {
       files.splice(i, 1);
       if (currentMode === 'office2pdf') { officePreview.style.display = 'none'; officePreview.innerHTML = ''; }
@@ -750,7 +778,7 @@ async function doPdf2Img() {
       pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     }
 
-    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    const pdf = await pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
     const totalPages = pdf.numPages;
     const imageFiles = [];
 
@@ -861,7 +889,7 @@ async function doFontFix() {
     setStatus(`変換中... (${i + 1}/${files.length}) ${item.file.name}`);
     try {
       const arrayBuffer = await item.file.arrayBuffer();
-      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer, isEvalSupported: false }).promise;
       const totalPages = pdf.numPages;
       const doc = await PDFLib.PDFDocument.create();
 
@@ -1022,6 +1050,12 @@ function loadScript(src) {
     s.src = src; s.onload = resolve; s.onerror = reject;
     document.head.appendChild(s);
   });
+}
+
+// DOMPurify（プレビューに入れるHTMLのサニタイズ用・版番号固定）
+async function ensureDOMPurify() {
+  if (!window.DOMPurify) await loadScript('https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js');
+  return window.DOMPurify;
 }
 
 // ===== ベクター化（画像→.ai/.svg） =====
@@ -1426,10 +1460,31 @@ function refreshRenamePreview() {
 }
 function escHtml(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 
+// ---- 処理中の進捗表示・ボタン無効化（送付先付番の共通） ----
+function setRenameBusy(busy) {
+  document.getElementById('renameProcessBtn').disabled = busy;
+  document.getElementById('renameFSABtn').disabled = busy;
+  document.getElementById('renameClearBtn').disabled = busy;
+}
+function updateRenameProgress(done, total, state, label) {
+  const wrap = document.getElementById('renameProgress');
+  const bar = document.getElementById('renameProgressBar');
+  const txt = document.getElementById('renameProgressText');
+  const note = document.getElementById('renameProgressNote');
+  const pct = total > 0 ? Math.min(100, Math.floor(done / total * 100)) : 0;
+  wrap.style.display = 'block';
+  bar.style.width = (state === 'success' ? 100 : pct) + '%';
+  bar.className = 'progress-bar' + (state ? ' ' + state : '');
+  txt.textContent = label || (pct + '%（' + done + ' / ' + total + '件）');
+  note.style.display = state ? 'none' : '';
+}
+
 // ---- 付番実行 → ZIP出力 ----
 async function doRename() {
   const btn = document.getElementById('renameProcessBtn');
   btn.disabled = true; btn.textContent = '処理中...';
+  setRenameBusy(true);
+  updateRenameProgress(0, renameItems.length, '');
   document.getElementById('renameOutput').innerHTML = '';
   try {
     const zip = new JSZip();
@@ -1440,6 +1495,7 @@ async function doRename() {
       const m = matchMaster(it.folderName);
       if (!m) { skipped++; continue; }
       setRenameStatus(`付番中... ${i + 1}/${renameItems.length}`);
+      updateRenameProgress(i, renameItems.length, '');
       const bytes = await it.file.arrayBuffer();
       const newName = buildNewName(m, it.file.name, it.folderName);
       const dir = it.relPath.split('/').slice(0, -1).join('/');
@@ -1449,6 +1505,7 @@ async function doRename() {
       await new Promise(r => setTimeout(r, 0));
     }
     setRenameStatus('ZIPを作成中...');
+    updateRenameProgress(renameItems.length, renameItems.length, '', 'ZIPを作成中...');
     const zipBlob = await zip.generateAsync({ type: 'blob' });
     downloadBlob(zipBlob, '送付先付番_' + dateStr() + '.zip');
 
@@ -1466,11 +1523,14 @@ async function doRename() {
     csvBtn.addEventListener('click', () => downloadBlob(csvBlob, '送付先付番ログ_' + dateStr() + '.csv'));
     out.querySelector('div').appendChild(csvBtn);
     setRenameStatus(`完了！ ${done}件付番`, 'success');
+    updateRenameProgress(renameItems.length, renameItems.length, 'success', `完了 100%（${done}件付番・ZIPをダウンロード済み）`);
   } catch (e) {
     setRenameStatus('付番に失敗しました: ' + e.message, 'error');
+    updateRenameProgress(0, 0, 'error', 'エラー: 付番に失敗しました（' + e.message + '）');
   }
-  btn.textContent = '付番してZIP出力';
+  btn.textContent = 'ZIPで出力（少量向け）';
   btn.disabled = false;
+  setRenameBusy(false);
   refreshRenamePreview();
 }
 function setRenameStatus(msg, type) {
@@ -1497,6 +1557,8 @@ async function doRenameFSA() {
   const zipBtn = document.getElementById('renameProcessBtn');
   btn.disabled = true; btn.textContent = '処理中...';
   zipBtn.disabled = true;
+  setRenameBusy(true);
+  updateRenameProgress(0, renameItems.length, '');
   document.getElementById('renameOutput').innerHTML = '';
 
   const log = [['フォルダ', '判定送付先', '番号', '元ファイル名', '付番後ファイル名']];
@@ -1506,6 +1568,7 @@ async function doRenameFSA() {
   try {
     for (let i = 0; i < renameItems.length; i++) {
       const it = renameItems[i];
+      updateRenameProgress(i, renameItems.length, '');
       const m = matchMaster(it.folderName);
       if (!m) { skipped++; continue; }
 
@@ -1540,6 +1603,7 @@ async function doRenameFSA() {
     }
 
     setRenameStatus('ログCSVを出力中...');
+    updateRenameProgress(renameItems.length, renameItems.length, '', 'ログCSVを出力中...');
     await new Promise(r => setTimeout(r, 0));
 
     // 付番ログCSVを出力フォルダ内に書き出す
@@ -1563,14 +1627,21 @@ async function doRenameFSA() {
       ${failMsg}
     </div>`;
     setRenameStatus(`完了！ ${done}件付番 / 成功${done}件・失敗${failed.length}件`, done > 0 && failed.length === 0 ? 'success' : 'error');
+    if (done > 0 && failed.length === 0) {
+      updateRenameProgress(renameItems.length, renameItems.length, 'success', `完了 100%（${done}件付番してフォルダへ書き出し済み）`);
+    } else {
+      updateRenameProgress(done, renameItems.length, 'error', `エラー: ${failed.length}件が失敗（成功${done}件・詳細は下の一覧）`);
+    }
 
   } catch (e) {
     setRenameStatus('フォルダ出力に失敗しました: ' + e.message, 'error');
+    updateRenameProgress(0, 0, 'error', 'エラー: フォルダ出力に失敗しました（' + e.message + '）');
   }
 
   btn.textContent = 'フォルダへ直接出力（大量ファイル向け・推奨）';
   btn.disabled = false;
   zipBtn.disabled = renameItems.length === 0;
+  setRenameBusy(false);
   refreshRenamePreview();
 }
 
